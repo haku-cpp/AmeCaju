@@ -141,31 +141,38 @@ class MultiRoomAudioInput(AudioInput):
         self._latest: dict[str, tuple[float, rtc.AudioFrame]] = {}
         self._energy: dict[str, tuple[float, float]] = {}
         self._tasks: list[asyncio.Task] = []
+        # on_detached は一時的なデタッチ（RecorderIOラップ・音声無効化）でも
+        # 呼ばれ、その後 on_attached で復帰しうるため、閉鎖フラグは
+        # on_attached で必ず解除する。
         self._closed = False
+        self._detached = False
+        self._room_handlers_registered = False
         self._next_emit: float | None = None
 
     # --- AudioInput hooks ---
     def on_attached(self) -> None:
         super().on_attached()
-        if getattr(self, "_attached_once", False):
-            return
-        self._attached_once = True
+        self._closed = False
+        self._detached = False
         logger.info(
             "multi-audio attached; remote participants: %s",
             [p.identity for p in self._room.remote_participants.values()],
         )
-        self._room.on("participant_connected", self._on_participant_connected)
-        self._room.on("participant_disconnected", self._on_participant_disconnected)
+        if not self._room_handlers_registered:
+            self._room_handlers_registered = True
+            self._room.on("participant_connected", self._on_participant_connected)
+            self._room.on("participant_disconnected", self._on_participant_disconnected)
         for p in list(self._room.remote_participants.values()):
             self._attach(p)
 
     def on_detached(self) -> None:
-        self._closed = True
-        self._room.off("participant_connected", self._on_participant_connected)
-        self._room.off("participant_disconnected", self._on_participant_disconnected)
+        # 一時的なデタッチとして扱う。__anext__ は無音を返し続け、
+        # StopAsyncIteration は投げない（forward taskが永久終了するため）。
+        self._detached = True
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
+        self._readers.clear()
         for s in self._streams.values():
             try:
                 asyncio.get_event_loop().create_task(s.aclose())
@@ -187,7 +194,7 @@ class MultiRoomAudioInput(AudioInput):
 
     def _attach(self, p: rtc.RemoteParticipant) -> None:
         if (
-            self._closed
+            self._detached
             or self._is_agent(p)
             or p.identity in self._readers
         ):
@@ -249,7 +256,7 @@ class MultiRoomAudioInput(AudioInput):
         identity = p.identity
         try:
             pubs_logged = False
-            while not self._closed and identity in self._room.remote_participants:
+            while not self._detached and identity in self._room.remote_participants:
                 self._ensure_audio_subscribed(p)
                 if not pubs_logged:
                     pubs_logged = True
@@ -284,7 +291,7 @@ class MultiRoomAudioInput(AudioInput):
                     self._streams[identity] = stream
                     logger.info("audio stream opened for %s", identity)
                     async for frame in stream:
-                        if self._closed:
+                        if self._detached:
                             return
                         self._latest[identity] = (time.monotonic(), frame)
                         self._note_energy(identity, frame)
@@ -326,8 +333,8 @@ class MultiRoomAudioInput(AudioInput):
 
     # --- frame production ---
     async def __anext__(self) -> rtc.AudioFrame:
-        if self._closed:
-            raise StopAsyncIteration
+        # StopAsyncIteration は投げない。_forward_audio_task が永久終了し
+        # Geminiへ音声が届かなくなるため。デタッチ中は無音フレームを返す。
         if not hasattr(self, "_anext_logged"):
             self._anext_logged = True
             logger.info("multi-audio __anext__ started")
