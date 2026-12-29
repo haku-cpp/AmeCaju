@@ -284,7 +284,9 @@ async def entrypoint(ctx: agents.JobContext):
     await session.start(
         room=ctx.room,
         agent=agent,
-        room_input_options=RoomInputOptions(close_on_disconnect=True),
+        # 1人が退出してもエージェントセッションは維持する。
+        # 全員退出時の終了は下の_empty_room_watchdogが担当する。
+        room_input_options=RoomInputOptions(close_on_disconnect=False),
         room_output_options=RoomOutputOptions(
             transcription_enabled=True,
             audio_enabled=True,
