@@ -220,17 +220,53 @@ class MultiRoomAudioInput(AudioInput):
     def _mic_track(p: rtc.RemoteParticipant) -> rtc.RemoteTrack | None:
         """購読済みのマイクトラックを返す（RoomIOと同じ経路を使う）。"""
         for pub in p.track_publications.values():
-            if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
+            if pub.kind != rtc.TrackKind.KIND_AUDIO:
+                continue
+            # sourceが取れない場合もあるため、マイク以外の音声
+            # （画面共有音声等）は除外しつつ寛容に拾う
+            if pub.source not in (
+                rtc.TrackSource.SOURCE_UNKNOWN,
+                rtc.TrackSource.SOURCE_MICROPHONE,
+            ):
                 continue
             track = pub.track
             if isinstance(track, rtc.RemoteTrack):
                 return track
         return None
 
+    @staticmethod
+    def _ensure_audio_subscribed(p: rtc.RemoteParticipant) -> None:
+        """音声パブリケーションの購読を明示的に要求する。
+        auto_subscribeが効かないケースに備える。"""
+        for pub in p.track_publications.values():
+            if pub.kind == rtc.TrackKind.KIND_AUDIO and not pub.subscribed:
+                try:
+                    pub.set_subscribed(True)
+                except Exception:
+                    pass
+
     async def _read_participant(self, p: rtc.RemoteParticipant) -> None:
         identity = p.identity
         try:
+            pubs_logged = False
             while not self._closed and identity in self._room.remote_participants:
+                self._ensure_audio_subscribed(p)
+                if not pubs_logged:
+                    pubs_logged = True
+                    logger.info(
+                        "track publications for %s: %s",
+                        identity,
+                        [
+                            (
+                                pub.sid,
+                                str(pub.kind),
+                                str(pub.source),
+                                pub.subscribed,
+                                pub.track is not None,
+                            )
+                            for pub in p.track_publications.values()
+                        ],
+                    )
                 track = self._mic_track(p)
                 if track is None:
                     # マイク未publish・未subscribeの場合は待つ
