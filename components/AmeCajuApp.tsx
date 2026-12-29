@@ -4,8 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Room,
   RoomEvent,
+  Track,
   type LocalParticipant,
   type Participant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
 } from "livekit-client";
 
 // ---------- types ----------
@@ -88,7 +91,28 @@ export default function AmeCajuApp() {
 
   const roomRef = useRef<Room | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
+  const audioRef = useRef<HTMLDivElement | null>(null);
   const idRef = useRef(0);
+
+  // リモート参加者（人間・AI）の音声を<audio>要素にアタッチして再生する
+  const attachAudio = useCallback((track: RemoteTrack) => {
+    const container = audioRef.current;
+    if (!container || track.kind !== Track.Kind.Audio) return;
+    if (track.attachedElements.length > 0) return;
+    const el = track.attach();
+    el.autoplay = true;
+    container.appendChild(el);
+  }, []);
+
+  const attachParticipantAudio = useCallback(
+    (p: Participant) => {
+      for (const pub of p.trackPublications.values()) {
+        const t = (pub as RemoteTrackPublication).track;
+        if (t) attachAudio(t as RemoteTrack);
+      }
+    },
+    [attachAudio]
+  );
 
   // 顔文字をゆっくり切り替え
   useEffect(() => {
@@ -143,6 +167,12 @@ export default function AmeCajuApp() {
       r.on(RoomEvent.ActiveSpeakersChanged, (speakers) =>
         setSpeakingIds(new Set(speakers.map((s) => s.sid)))
       );
+      r.on(RoomEvent.TrackSubscribed, (track) => {
+        attachAudio(track as RemoteTrack);
+      });
+      r.on(RoomEvent.TrackUnsubscribed, (track) => {
+        (track as RemoteTrack).detach().forEach((el) => el.remove());
+      });
       r.on(RoomEvent.DataReceived, (payload, _p, _k, topic) => {
         try {
           const msg = JSON.parse(new TextDecoder().decode(payload));
@@ -171,6 +201,9 @@ export default function AmeCajuApp() {
       setRoomName(data.room);
       setLocalParticipant(r.localParticipant);
       setParticipants([...(r.remoteParticipants?.values() ?? [])]);
+      for (const p of r.remoteParticipants?.values() ?? []) {
+        attachParticipantAudio(p);
+      }
       await r.localParticipant.setMicrophoneEnabled(true);
       setMicEnabled(true);
       setJoined(true);
@@ -179,7 +212,7 @@ export default function AmeCajuApp() {
     } finally {
       setConnecting(false);
     }
-  }, [name, roomName, settings, aiMutedLocal]);
+  }, [name, roomName, settings, aiMutedLocal, attachAudio, attachParticipantAudio]);
 
   const leave = useCallback(async () => {
     await roomRef.current?.disconnect();
@@ -252,11 +285,13 @@ export default function AmeCajuApp() {
       : "waiting";
 
   return (
-    <div className="flex h-screen w-screen bg-background text-foreground">
+    <div className="flex h-dvh w-screen flex-col bg-background text-foreground md:h-screen md:flex-row">
+      {/* リモート音声の再生先（非表示） */}
+      <div ref={audioRef} className="hidden" />
       {/* ===== 左 60% ===== */}
-      <div className="flex w-[60%] flex-col border-r border-panel-border">
+      <div className="flex min-h-0 w-full flex-1 flex-col border-b border-panel-border md:w-[60%] md:flex-none md:border-b-0 md:border-r">
         {/* 上部: 参加/退出 */}
-        <div className="flex items-center gap-3 border-b border-panel-border p-4">
+        <div className="flex flex-wrap items-center gap-3 border-b border-panel-border p-4">
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -374,7 +409,7 @@ export default function AmeCajuApp() {
       </div>
 
       {/* ===== 右 40% ===== */}
-      <div className="flex w-[40%] flex-col">
+      <div className="flex h-[45%] w-full flex-col md:h-auto md:w-[40%] md:flex-none">
         {/* 上部: AI設定 */}
         <div className="border-b border-panel-border p-4">
           <h2 className="mb-3 text-xs font-semibold uppercase tracking-widest text-zinc-400">
