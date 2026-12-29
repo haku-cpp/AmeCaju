@@ -19,6 +19,7 @@ load_dotenv(Path(__file__).parent.parent / ".env.local")
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 from livekit import agents, rtc  # noqa: E402
+from livekit import api as lk_api  # noqa: E402
 from livekit.agents import (  # noqa: E402
     Agent,
     AgentSession,
@@ -110,11 +111,37 @@ def resolve_voice(settings: dict) -> str:
 async def entrypoint(ctx: agents.JobContext):
     settings = load_settings(ctx.room)
 
-    # 多重ディスパッチ対策: 既にAIエージェントがルームにいる場合は即終了。
-    # （フロントのディスパッチ判定とジョブ起動の間のレースを防ぐ保険）
-    await asyncio.sleep(2.0)
-    for p in ctx.room.remote_participants.values():
-        if p.identity.startswith("agent-") or p.attributes.get("role") == "ai":
+    # 多重ディスパッチ対策: 既にAIエージェントがルームにいる場合、
+    # 新しいジョブが既存エージェントを退出させて自身が引き継ぐ。
+    # これにより「参加者としては残っているがセッションが死んでいる」
+    # 古いエージェントによるAI無応答も自己修復される。
+    await asyncio.sleep(1.0)
+    my_identity = ctx.room.local_participant.identity
+
+    def _other_agents():
+        return [
+            p
+            for p in ctx.room.remote_participants.values()
+            if p.identity.startswith("agent-") or p.attributes.get("role") == "ai"
+        ]
+
+    for p in _other_agents():
+        try:
+            await ctx.api.room.remove_participant(
+                lk_api.RoomParticipantIdentity(
+                    room=ctx.room.name, identity=p.identity
+                )
+            )
+        except Exception:
+            pass
+
+    if _other_agents():
+        await asyncio.sleep(1.0)
+
+    # なお他のエージェントが残っている場合は、identityが小さい方を残して終了
+    # （同時起動時に互いを退出させ合って全滅するのを防ぐ決定的タイブレーク）
+    for p in _other_agents():
+        if p.identity < my_identity:
             ctx.log.info("another agent already in room; exiting")
             return
 
@@ -251,6 +278,32 @@ async def entrypoint(ctx: agents.JobContext):
     )
 
     await publish_status("listening")
+
+    # 人間が全員退出してから60秒経過したらジョブを終了する。
+    # AIだけがルームに残り続けて次回入室時のディスパッチを阻害したり、
+    # セッション切れのまま居座るのを防ぐ。
+    async def _empty_room_watchdog():
+        empty_since: float | None = None
+        while True:
+            await asyncio.sleep(10)
+            humans = [
+                p
+                for p in ctx.room.remote_participants.values()
+                if not p.identity.startswith("agent-")
+                and p.attributes.get("role") != "ai"
+            ]
+            now = asyncio.get_event_loop().time()
+            if humans:
+                empty_since = None
+                continue
+            if empty_since is None:
+                empty_since = now
+            elif now - empty_since > 60:
+                ctx.log.info("no human participants for 60s; shutting down")
+                ctx.shutdown("room empty")
+                return
+
+    asyncio.create_task(_empty_room_watchdog())
 
 
 if __name__ == "__main__":
