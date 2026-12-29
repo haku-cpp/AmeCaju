@@ -41,17 +41,32 @@ export async function POST(req: Request) {
         });
     }
 
-    // AIエージェントをルームにディスパッチ
-    const dispatchClient = new AgentDispatchClient(
-      httpUrl(livekitUrl),
-      apiKey,
-      apiSecret
-    );
-    await dispatchClient
-      .createDispatch(room, "amecaju-agent")
-      .catch(() => {
-        /* 既にディスパッチ済み or エージェント未起動の場合は無視 */
-      });
+    // AIエージェントをルームにディスパッチ（既にAIがいる場合はスキップ）
+    let agentPresent = false;
+    try {
+      const participants = await roomService.listParticipants(room);
+      agentPresent = participants.some(
+        (p) =>
+          p.identity.startsWith("agent-") ||
+          p.name === "AmeCaju AI" ||
+          p.attributes?.["role"] === "ai"
+      );
+    } catch {
+      /* ルーム未作成時はagentPresent=falseのまま */
+    }
+
+    if (!agentPresent) {
+      const dispatchClient = new AgentDispatchClient(
+        httpUrl(livekitUrl),
+        apiKey,
+        apiSecret
+      );
+      await dispatchClient
+        .createDispatch(room, "amecaju-agent")
+        .catch(() => {
+          /* 既にディスパッチ済み or エージェント未起動の場合は無視 */
+        });
+    }
 
     const at = new AccessToken(apiKey, apiSecret, {
       identity: `user-${crypto.randomUUID()}`,

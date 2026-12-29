@@ -110,6 +110,14 @@ def resolve_voice(settings: dict) -> str:
 async def entrypoint(ctx: agents.JobContext):
     settings = load_settings(ctx.room)
 
+    # 多重ディスパッチ対策: 既にAIエージェントがルームにいる場合は即終了。
+    # （フロントのディスパッチ判定とジョブ起動の間のレースを防ぐ保険）
+    await asyncio.sleep(2.0)
+    for p in ctx.room.remote_participants.values():
+        if p.identity.startswith("agent-") or p.attributes.get("role") == "ai":
+            ctx.log.info("another agent already in room; exiting")
+            return
+
     # AIであることを参加者属性で示す（フロントエンドが識別するため）
     try:
         lp = ctx.room.local_participant
@@ -129,8 +137,8 @@ async def entrypoint(ctx: agents.JobContext):
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     # 無音がこの時間続いて初めて「話し終わり」と判定する。
-                    # デフォルトより長めにして、言い淀みでの誤割り込みを防ぐ。
-                    silence_duration_ms=1500,
+                    # 言い淀みでの誤割り込みを防ぎつつ、体感遅延を抑えるため1秒。
+                    silence_duration_ms=1000,
                     prefix_padding_ms=300,
                 )
             ),

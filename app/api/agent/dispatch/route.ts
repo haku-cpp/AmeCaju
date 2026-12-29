@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { AgentDispatchClient } from "livekit-server-sdk";
+import { AgentDispatchClient, RoomServiceClient } from "livekit-server-sdk";
 
 function httpUrl(wsUrl: string) {
   return wsUrl.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
@@ -16,11 +16,22 @@ export async function POST(req: Request) {
   }
 
   try {
-    const dispatchClient = new AgentDispatchClient(
-      httpUrl(livekitUrl),
-      apiKey,
-      apiSecret
+    const http = httpUrl(livekitUrl);
+
+    // 既にAIエージェントがルームにいる場合はスキップ（多重召喚防止）
+    const roomService = new RoomServiceClient(http, apiKey, apiSecret);
+    const participants = await roomService.listParticipants(room);
+    const agentPresent = participants.some(
+      (p) =>
+        p.identity.startsWith("agent-") ||
+        p.name === "AmeCaju AI" ||
+        p.attributes?.["role"] === "ai"
     );
+    if (agentPresent) {
+      return NextResponse.json({ ok: true, skipped: "agent already present" });
+    }
+
+    const dispatchClient = new AgentDispatchClient(http, apiKey, apiSecret);
     const dispatch = await dispatchClient.createDispatch(room, "amecaju-agent");
     return NextResponse.json({ ok: true, dispatchId: dispatch.id });
   } catch (e) {

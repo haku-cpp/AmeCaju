@@ -231,6 +231,18 @@ export default function AmeCajuApp() {
                 };
                 return next;
               }
+              // 保険: 直近の確定行と話者・本文が完全一致する重複は破棄
+              const speakerName = msg.isAI ? "ai" : msg.speaker || "unknown";
+              const text = msg.text || "";
+              const isDup = prev
+                .slice(-3)
+                .some(
+                  (t) =>
+                    t.final &&
+                    (t.isAI ? "ai" : t.speaker) === speakerName &&
+                    t.text === text
+                );
+              if (isDup) return prev;
               return [
                 ...prev,
                 {
