@@ -10,7 +10,10 @@ import asyncio
 import json
 import logging
 import os
+import time
 from pathlib import Path
+
+import numpy as np
 
 logger = logging.getLogger("amecaju-agent")
 
@@ -26,15 +29,14 @@ from livekit import api as lk_api  # noqa: E402
 from livekit.agents import (  # noqa: E402
     Agent,
     AgentSession,
-    RoomInputOptions,
-    RoomOutputOptions,
     cli,
 )
-from livekit.agents.voice import events  # noqa: E402
+from livekit.agents.voice import events, room_io  # noqa: E402
+from livekit.agents.voice.io import AudioInput  # noqa: E402
 from livekit.plugins.google import realtime  # noqa: E402
 from google.genai import types  # noqa: E402
 
-AGENT_NAME = "amecaju-agent"
+AGENT_NAME = os.environ.get("AMECAJU_AGENT_NAME", "amecaju-agent")
 TOPIC_TRANSCRIPT = "amecaju-transcript"
 TOPIC_STATUS = "amecaju-status"
 TOPIC_CMD = "amecaju-cmd"
@@ -113,6 +115,220 @@ def resolve_voice(settings: dict) -> str:
     return voice if voice in VALID_VOICES else "Kore"
 
 
+class MultiRoomAudioInput(AudioInput):
+    """ルーム内の全リモート参加者（AI以外）のマイク音声をリアルタイムで
+    ミックスしてAgentSessionへ供給するAudioInput。
+
+    RoomIO標準の音声入力は「リンクした1人の参加者」のみを聞くため、
+    3人通話ではリンクされなかった人の声がAIに届かない。
+    このクラスは全参加者のトラックを購読してミックスする。
+    """
+
+    FRAME_MS = 20
+    # この秒数より古いフレームは無音として扱う（途切れたストリーム対策）
+    FRAME_STALE_S = 0.25
+    # 発話者推定用: この秒数以内のエネルギーを有効とする
+    SPEAKER_WINDOW_S = 1.5
+
+    def __init__(self, room: rtc.Room, sample_rate: int = 24000):
+        super().__init__(label="amecaju-multi-room-audio")
+        self._room = room
+        self._sample_rate = sample_rate
+        self._frame_samples = sample_rate * self.FRAME_MS // 1000
+        self._frame_dur = self.FRAME_MS / 1000.0
+        self._streams: dict[str, rtc.AudioStream] = {}
+        self._readers: set[str] = set()
+        self._latest: dict[str, tuple[float, rtc.AudioFrame]] = {}
+        self._energy: dict[str, tuple[float, float]] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._closed = False
+        self._next_emit: float | None = None
+
+    # --- AudioInput hooks ---
+    def on_attached(self) -> None:
+        super().on_attached()
+        if getattr(self, "_attached_once", False):
+            return
+        self._attached_once = True
+        logger.info(
+            "multi-audio attached; remote participants: %s",
+            [p.identity for p in self._room.remote_participants.values()],
+        )
+        self._room.on("participant_connected", self._on_participant_connected)
+        self._room.on("participant_disconnected", self._on_participant_disconnected)
+        for p in list(self._room.remote_participants.values()):
+            self._attach(p)
+
+    def on_detached(self) -> None:
+        self._closed = True
+        self._room.off("participant_connected", self._on_participant_connected)
+        self._room.off("participant_disconnected", self._on_participant_disconnected)
+        for t in self._tasks:
+            t.cancel()
+        self._tasks.clear()
+        for s in self._streams.values():
+            try:
+                asyncio.get_event_loop().create_task(s.aclose())
+            except Exception:
+                pass
+        self._streams.clear()
+        self._latest.clear()
+        self._energy.clear()
+        super().on_detached()
+
+    # --- participant management ---
+    @staticmethod
+    def _is_agent(p: rtc.RemoteParticipant) -> bool:
+        return (
+            p.identity.startswith("agent-")
+            or p.attributes.get("role") == "ai"
+            or p.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+        )
+
+    def _attach(self, p: rtc.RemoteParticipant) -> None:
+        if (
+            self._closed
+            or self._is_agent(p)
+            or p.identity in self._readers
+        ):
+            return
+        self._readers.add(p.identity)
+        logger.info("attaching audio for participant %s", p.identity)
+
+        async def _run() -> None:
+            try:
+                await self._read_participant(p)
+            finally:
+                self._readers.discard(p.identity)
+
+        self._tasks.append(asyncio.create_task(_run()))
+
+    def _on_participant_connected(self, p: rtc.RemoteParticipant) -> None:
+        self._attach(p)
+
+    def _on_participant_disconnected(self, p: rtc.RemoteParticipant) -> None:
+        self._latest.pop(p.identity, None)
+        self._energy.pop(p.identity, None)
+        s = self._streams.pop(p.identity, None)
+        if s is not None:
+            try:
+                asyncio.get_event_loop().create_task(s.aclose())
+            except Exception:
+                pass
+
+    @staticmethod
+    def _mic_track(p: rtc.RemoteParticipant) -> rtc.RemoteTrack | None:
+        """購読済みのマイクトラックを返す（RoomIOと同じ経路を使う）。"""
+        for pub in p.track_publications.values():
+            if pub.source != rtc.TrackSource.SOURCE_MICROPHONE:
+                continue
+            track = pub.track
+            if isinstance(track, rtc.RemoteTrack):
+                return track
+        return None
+
+    async def _read_participant(self, p: rtc.RemoteParticipant) -> None:
+        identity = p.identity
+        try:
+            while not self._closed and identity in self._room.remote_participants:
+                track = self._mic_track(p)
+                if track is None:
+                    # マイク未publish・未subscribeの場合は待つ
+                    await asyncio.sleep(0.25)
+                    continue
+                stream: rtc.AudioStream | None = None
+                try:
+                    logger.info("opening audio stream for %s (track %s)", identity, track.sid)
+                    stream = rtc.AudioStream.from_track(
+                        track=track,
+                        sample_rate=self._sample_rate,
+                        num_channels=1,
+                        frame_size_ms=self.FRAME_MS,
+                    )
+                    self._streams[identity] = stream
+                    logger.info("audio stream opened for %s", identity)
+                    async for frame in stream:
+                        if self._closed:
+                            return
+                        self._latest[identity] = (time.monotonic(), frame)
+                        self._note_energy(identity, frame)
+                    logger.info("audio stream ended for %s", identity)
+                except Exception as e:
+                    logger.warning("audio stream error for %s: %s", identity, e)
+                finally:
+                    self._streams.pop(identity, None)
+                    if stream is not None:
+                        try:
+                            await stream.aclose()
+                        except Exception:
+                            pass
+                # マイク未publish・track一時切断などに備えて再試行
+                await asyncio.sleep(0.3)
+        finally:
+            self._streams.pop(identity, None)
+            self._latest.pop(identity, None)
+            self._energy.pop(identity, None)
+
+    def _note_energy(self, identity: str, frame: rtc.AudioFrame) -> None:
+        try:
+            data = np.frombuffer(frame.data, dtype=np.int16)
+            if data.size == 0:
+                return
+            rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+            self._energy[identity] = (time.monotonic(), rms)
+        except Exception:
+            pass
+
+    def dominant_speaker(self) -> str | None:
+        """直近の発話エネルギーが最大の参加者identityを返す（文字起こしの話者推定用）。"""
+        now = time.monotonic()
+        best_id, best_rms = None, 300.0  # 無音ノイズを除く閾値
+        for identity, (ts, rms) in self._energy.items():
+            if now - ts < self.SPEAKER_WINDOW_S and rms > best_rms:
+                best_id, best_rms = identity, rms
+        return best_id
+
+    # --- frame production ---
+    async def __anext__(self) -> rtc.AudioFrame:
+        if self._closed:
+            raise StopAsyncIteration
+        if not hasattr(self, "_anext_logged"):
+            self._anext_logged = True
+            logger.info("multi-audio __anext__ started")
+        loop = asyncio.get_event_loop()
+        now = loop.time()
+        if self._next_emit is None:
+            self._next_emit = now
+        wait = self._next_emit - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        else:
+            self._next_emit = now
+        self._next_emit += self._frame_dur
+
+        n = self._frame_samples
+        mix = np.zeros(n, dtype=np.int64)
+        now_mono = time.monotonic()
+        for identity, (ts, frame) in list(self._latest.items()):
+            if now_mono - ts > self.FRAME_STALE_S:
+                continue
+            try:
+                data = np.frombuffer(frame.data, dtype=np.int16)
+            except Exception:
+                continue
+            if data.size == 0:
+                continue
+            m = min(n, data.size)
+            mix[:m] += data[:m].astype(np.int64)
+        out = np.clip(mix, -32768, 32767).astype(np.int16)
+        return rtc.AudioFrame(
+            data=out.tobytes(),
+            sample_rate=self._sample_rate,
+            num_channels=1,
+            samples_per_channel=n,
+        )
+
+
 async def entrypoint(ctx: agents.JobContext):
     # entrypoint 実行時点ではルーム未接続のため、まず明示的に接続する。
     # （local_participant / remote_participants / room.metadata は
@@ -162,6 +378,10 @@ async def entrypoint(ctx: agents.JobContext):
         await lp.set_attributes({"role": "ai"})
     except Exception:
         pass
+
+    # 全参加者の音声をミックスする入力（RoomIOの単一参加者リンクでは
+    # 2人目以降の声が届かないため）
+    multi_input = MultiRoomAudioInput(ctx.room)
 
     session = AgentSession(
         llm=realtime.RealtimeModel(
@@ -223,6 +443,13 @@ async def entrypoint(ctx: agents.JobContext):
                 if p.identity == sid or p.sid == sid:
                     speaker = p.name or p.identity
                     break
+        else:
+            # ミックス入力ではspeaker_idが取れないため、直近の発話者を推定
+            dom = multi_input.dominant_speaker()
+            if dom:
+                p = ctx.room.remote_participants.get(dom)
+                if p is not None:
+                    speaker = p.name or p.identity
         asyncio.ensure_future(
             publish(  # type: ignore[name-defined]
                 {
@@ -281,15 +508,17 @@ async def entrypoint(ctx: agents.JobContext):
             asyncio.ensure_future(publish_status("listening"))  # type: ignore[name-defined]
 
     agent = Agent(instructions=build_instructions(settings))
+    # カスタム音声入力をセットしてからstartする。
+    # RoomIOは音声出力・文字起こし出力用にのみ使われる。
+    session.input.audio = multi_input
     await session.start(
         room=ctx.room,
         agent=agent,
-        # 1人が退出してもエージェントセッションは維持する。
-        # 全員退出時の終了は下の_empty_room_watchdogが担当する。
-        room_input_options=RoomInputOptions(close_on_disconnect=False),
-        room_output_options=RoomOutputOptions(
-            transcription_enabled=True,
-            audio_enabled=True,
+        room_options=room_io.RoomOptions(
+            # 1人が退出してもエージェントセッションは維持する。
+            # 全員退出時の終了は下の_empty_room_watchdogが担当する。
+            # audio_output / text_output はデフォルトで有効。
+            close_on_disconnect=False,
         ),
     )
 
