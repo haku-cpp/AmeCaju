@@ -95,6 +95,9 @@ def build_instructions(settings: dict) -> str:
     base += (
         "\n\nあなたの発話は日本語で行ってください。"
         "発話は簡潔に、会話のテンポを崩さないようにしてください。"
+        "\n\n【会話マナー】人間が話している途中や、単語の区切り・言い淀みの"
+        "瞬間に割り込まないでください。相手の話が一通り終わってから"
+        "一呼吸（約1秒）おいて、短く返答してください。"
     )
     return base
 
@@ -123,6 +126,14 @@ async def entrypoint(ctx: agents.JobContext):
             voice=resolve_voice(settings),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    # 無音がこの時間続いて初めて「話し終わり」と判定する。
+                    # デフォルトより長めにして、言い淀みでの誤割り込みを防ぐ。
+                    silence_duration_ms=1500,
+                    prefix_padding_ms=300,
+                )
+            ),
         ),
     )
 
@@ -170,6 +181,7 @@ async def entrypoint(ctx: agents.JobContext):
                     "text": ev.transcript,
                     "isAI": False,
                     "final": ev.is_final,
+                    "itemId": ev.item_id,
                 },
                 TOPIC_TRANSCRIPT,
             )
@@ -185,7 +197,13 @@ async def entrypoint(ctx: agents.JobContext):
         if text:
             asyncio.ensure_future(  # type: ignore[name-defined]
                 publish(
-                    {"speaker": "AmeCaju AI", "text": text, "isAI": True, "final": True},
+                    {
+                        "speaker": "AmeCaju AI",
+                        "text": text,
+                        "isAI": True,
+                        "final": True,
+                        "itemId": getattr(item, "id", None),
+                    },
                     TOPIC_TRANSCRIPT,
                 )
             )

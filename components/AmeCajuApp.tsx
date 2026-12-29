@@ -24,6 +24,7 @@ interface Settings {
 
 interface TranscriptEntry {
   id: number;
+  key: string;
   speaker: string;
   text: string;
   isAI: boolean;
@@ -152,7 +153,15 @@ export default function AmeCajuApp() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "failed to get token");
 
-      const r = new Room({ adaptiveStream: true, dynacast: true });
+      const r = new Room({
+        adaptiveStream: true,
+        dynacast: true,
+        audioCaptureDefaults: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       roomRef.current = r;
 
       r.on(RoomEvent.ParticipantConnected, (p) =>
@@ -177,16 +186,63 @@ export default function AmeCajuApp() {
         try {
           const msg = JSON.parse(new TextDecoder().decode(payload));
           if (topic === "amecaju-transcript") {
-            setTranscripts((prev) => [
-              ...prev,
-              {
-                id: ++idRef.current,
-                speaker: msg.speaker || "unknown",
-                text: msg.text || "",
-                isAI: !!msg.isAI,
-                final: msg.final !== false,
-              },
-            ]);
+            const key = `${msg.isAI ? "ai" : msg.speaker || "unknown"}:${
+              msg.itemId || ""
+            }`;
+            setTranscripts((prev) => {
+              let idx = prev.findIndex((t) => t.key === key);
+              // itemIdが無い場合は同一話者の最新interim行にフォールバック
+              if (idx < 0 && !msg.itemId) {
+                const speakerKey = msg.isAI ? "ai" : msg.speaker || "unknown";
+                for (let i = prev.length - 1; i >= 0; i--) {
+                  const t = prev[i];
+                  if (!t.final && (t.isAI ? "ai" : t.speaker) === speakerKey) {
+                    idx = i;
+                    break;
+                  }
+                }
+              }
+              if (msg.final === false) {
+                // 認識途中（interim）: 同じキーの行を最新テキストで上書き
+                if (idx >= 0) {
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], text: msg.text || "" };
+                  return next;
+                }
+                return [
+                  ...prev,
+                  {
+                    id: ++idRef.current,
+                    key,
+                    speaker: msg.speaker || "unknown",
+                    text: msg.text || "",
+                    isAI: !!msg.isAI,
+                    final: false,
+                  },
+                ];
+              }
+              // 確定発話: 既存のinterim行があれば確定に更新、なければ追加
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = {
+                  ...next[idx],
+                  text: msg.text || next[idx].text,
+                  final: true,
+                };
+                return next;
+              }
+              return [
+                ...prev,
+                {
+                  id: ++idRef.current,
+                  key,
+                  speaker: msg.speaker || "unknown",
+                  text: msg.text || "",
+                  isAI: !!msg.isAI,
+                  final: true,
+                },
+              ];
+            });
           } else if (topic === "amecaju-status" && msg.status) {
             setAiStatus(
               aiMutedLocal && msg.status !== "muted" ? "muted" : msg.status
@@ -285,11 +341,11 @@ export default function AmeCajuApp() {
       : "waiting";
 
   return (
-    <div className="flex h-dvh w-screen flex-col bg-background text-foreground md:h-screen md:flex-row">
+    <div className="flex min-h-dvh w-screen flex-col overflow-y-auto bg-background text-foreground md:h-screen md:flex-row md:overflow-hidden">
       {/* リモート音声の再生先（非表示） */}
       <div ref={audioRef} className="hidden" />
       {/* ===== 左 60% ===== */}
-      <div className="flex min-h-0 w-full flex-1 flex-col border-b border-panel-border md:w-[60%] md:flex-none md:border-b-0 md:border-r">
+      <div className="flex w-full flex-col border-b border-panel-border md:h-full md:w-[60%] md:flex-none md:border-b-0 md:border-r">
         {/* 上部: 参加/退出 */}
         <div className="flex flex-wrap items-center gap-3 border-b border-panel-border p-4">
           <input
@@ -324,7 +380,7 @@ export default function AmeCajuApp() {
         </div>
 
         {/* 中央上部: AIステータスカード */}
-        <div className="flex flex-1 items-start justify-center pt-10">
+        <div className="flex items-start justify-center px-4 pt-8 md:flex-1 md:pt-10">
           <div
             className={`flex h-36 w-64 flex-col items-center justify-center gap-2 rounded-lg border-2 border-panel-border bg-panel transition-all ${
               effectiveAiStatus === "speaking" ? "ai-speaking" : ""
@@ -350,7 +406,7 @@ export default function AmeCajuApp() {
         </div>
 
         {/* 中央下部: 人間メンバー */}
-        <div className="flex items-center justify-center gap-8 pb-6">
+        <div className="flex items-center justify-center gap-8 px-4 py-8 md:pb-6 md:pt-0">
           {humans.map((p) => {
             const speaking = speakingIds.has(p.sid);
             const isLocal = p === localParticipant;
@@ -409,9 +465,9 @@ export default function AmeCajuApp() {
       </div>
 
       {/* ===== 右 40% ===== */}
-      <div className="flex h-[45%] w-full flex-col md:h-auto md:w-[40%] md:flex-none">
+      <div className="flex w-full flex-col md:h-full md:w-[40%] md:flex-none">
         {/* 上部: AI設定 */}
-        <div className="border-b border-panel-border p-4">
+        <div className="border-b border-panel-border p-4 max-md:order-2">
           <h2 className="mb-3 text-xs font-semibold uppercase tracking-widest text-zinc-400">
             AI Settings
           </h2>
@@ -483,7 +539,7 @@ export default function AmeCajuApp() {
         </div>
 
         {/* 下部: 文字起こしログ */}
-        <div className="flex flex-1 flex-col">
+        <div className="flex h-80 flex-col max-md:order-1 md:h-auto md:flex-1">
           <div className="flex items-center justify-between border-b border-panel-border px-4 py-2">
             <h2 className="text-xs font-semibold uppercase tracking-widest text-zinc-400">
               AI memo
