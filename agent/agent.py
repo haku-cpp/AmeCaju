@@ -98,10 +98,12 @@ def build_instructions(settings: dict) -> str:
 
     base += (
         "\n\nあなたの発話は日本語で行ってください。"
-        "発話は簡潔に、会話のテンポを崩さないようにしてください。"
+        "返答は1〜3文を目安にし、質問や話題にはきちんと中身のある内容で"
+        "答えてください。「うん」「そうだね」だけで終わらせず、"
+        "具体的なコメントや補足を添えてください。"
         "\n\n【会話マナー】人間が話している途中や、単語の区切り・言い淀みの"
         "瞬間に割り込まないでください。相手の話が一通り終わってから"
-        "一呼吸（約1秒）おいて、短く返答してください。"
+        "短く間をおいて返答してください。"
     )
     return base
 
@@ -172,10 +174,14 @@ async def entrypoint(ctx: agents.JobContext):
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
                     # 無音がこの時間続いて初めて「話し終わり」と判定する。
-                    # 言い淀みでの誤割り込みを防ぎつつ、体感遅延を抑えるため1秒。
-                    silence_duration_ms=1000,
+                    # 短すぎると言い淀みで誤割り込みするため700msに設定。
+                    silence_duration_ms=700,
                     prefix_padding_ms=300,
                 )
+            ),
+            # ネイティブ音声モデルの推論遅延を抑えるため thinking を最小化
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.MINIMAL
             ),
         ),
     )
