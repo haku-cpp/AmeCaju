@@ -8,8 +8,11 @@ LiveKit Agents + Gemini Multimodal Live API で動作する会話参加AI。
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
+
+logger = logging.getLogger("amecaju-agent")
 
 from dotenv import load_dotenv
 
@@ -109,6 +112,11 @@ def resolve_voice(settings: dict) -> str:
 
 
 async def entrypoint(ctx: agents.JobContext):
+    # entrypoint 実行時点ではルーム未接続のため、まず明示的に接続する。
+    # （local_participant / remote_participants / room.metadata は
+    #   接続後でないと使えない）
+    await ctx.connect()
+
     settings = load_settings(ctx.room)
 
     # 多重ディスパッチ対策: 既にAIエージェントがルームにいる場合、
@@ -142,7 +150,7 @@ async def entrypoint(ctx: agents.JobContext):
     # （同時起動時に互いを退出させ合って全滅するのを防ぐ決定的タイブレーク）
     for p in _other_agents():
         if p.identity < my_identity:
-            ctx.log.info("another agent already in room; exiting")
+            logger.info("another agent already in room; exiting")
             return
 
     # AIであることを参加者属性で示す（フロントエンドが識別するため）
@@ -299,7 +307,7 @@ async def entrypoint(ctx: agents.JobContext):
             if empty_since is None:
                 empty_since = now
             elif now - empty_since > 60:
-                ctx.log.info("no human participants for 60s; shutting down")
+                logger.info("no human participants for 60s; shutting down")
                 ctx.shutdown("room empty")
                 return
 
